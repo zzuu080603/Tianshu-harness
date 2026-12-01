@@ -2,11 +2,13 @@
  * 统一 proxy 解析组件。
  *
  * 优先级（高 → 低）：config.network.proxy > HTTPS_PROXY/HTTP_PROXY 环境变量 > 直连。
- * NO_PROXY 匹配的域名始终直连，无论 proxy 来自 config 还是环境变量。
+ * NO_PROXY 匹配的域名与本机回环地址始终直连，无论 proxy 来自 config 还是环境变量。
  *
  * 抽取自 `src/tui/updater.ts` 的 `proxyForUrl` + `shouldBypassProxy`，扩展支持
  * config 注入，供 http-fetch / updater / 未来统一网络层复用。
  */
+
+import { isIP } from 'node:net'
 
 export interface ProxyResolverOptions {
   /** config.network.proxy 显式配置（优先于环境变量）。 */
@@ -240,6 +242,28 @@ export function effectiveUrlPort(url: URL): number | undefined {
 }
 
 /**
+ * 本机回环地址（localhost / 127.0.0.0/8 / ::1）永远直连。
+ *
+ * 代理（无论 config、环境变量还是 OS 系统代理）既无法访问调用方本机的服务，
+ * 也不该看到发往本机的明文请求（本地模型服务通常是 http，请求里带 API key、
+ * 提示词与代码）。远程 https 目标不受影响，照常走代理。
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const h = hostname.replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '')
+  if (h === 'localhost' || h.endsWith('.localhost')) return true
+  const v = isIP(h)
+  if (v === 4) return h.startsWith('127.')
+  if (v === 6) {
+    if (h === '::1' || h === '0:0:0:0:0:0:0:1') return true
+    const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(h)
+    if (m?.[1]) return m[1].startsWith('127.')
+    const hex = /^::ffff:([0-9a-f]{1,4}):[0-9a-f]{1,4}$/.exec(h)
+    return hex?.[1] !== undefined && (parseInt(hex[1], 16) >> 8) === 127
+  }
+  return false
+}
+
+/**
  * 解析某个 URL 应该走哪个代理。
  *
  * @returns proxy URL 字符串，或 `undefined`（直连）。
@@ -263,6 +287,8 @@ function resolveRawProxyForUrl(url: string, opts?: ProxyResolverOptions): string
   } catch {
     return undefined
   }
+  // 本机地址优先于一切代理来源（config / env / OS），见 isLoopbackHost
+  if (isLoopbackHost(parsed.hostname)) return undefined
   if (shouldBypassProxy(parsed.hostname, opts?.noProxy, effectiveUrlPort(parsed))) return undefined
 
   // config 显式配置优先

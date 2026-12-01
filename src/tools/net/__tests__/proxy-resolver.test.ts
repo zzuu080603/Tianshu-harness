@@ -1,6 +1,6 @@
 import { describe, it, beforeEach, afterEach } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveProxyForUrl, shouldBypassProxy, parseWindowsProxyOutput, parseScutilProxy } from '../proxy-resolver.js'
+import { resolveProxyForUrl, shouldBypassProxy, isLoopbackHost, parseWindowsProxyOutput, parseScutilProxy } from '../proxy-resolver.js'
 
 /** Bypass lists read NO_PROXY from the process; isolate cases from a polluted runner env. */
 function restoreEnv(key: string, value: string | undefined): void {
@@ -167,6 +167,21 @@ describe('resolveProxyForUrl', () => {
     )
   })
 
+  it('loopback targets always go direct, even with env and config proxy set', () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:7890'
+    process.env.HTTP_PROXY = 'http://127.0.0.1:7890'
+    for (const u of ['http://127.0.0.1:11434/v1', 'http://localhost:8000', 'https://[::1]:8443', 'http://127.1.2.3/']) {
+      assert.equal(resolveProxyForUrl(u), undefined, u)
+      assert.equal(resolveProxyForUrl(u, { proxyUrl: 'http://config:1080' }), undefined, u)
+    }
+  })
+
+  it('non-loopback targets still use the proxy', () => {
+    process.env.HTTPS_PROXY = 'http://127.0.0.1:7890'
+    assert.equal(resolveProxyForUrl('https://api.openai.com/v1'), 'http://127.0.0.1:7890')
+    assert.equal(resolveProxyForUrl('http://192.168.1.10:11434'), 'http://127.0.0.1:7890')
+  })
+
   it('returns undefined for invalid URL', () => {
     assert.equal(resolveProxyForUrl('not-a-url'), undefined)
   })
@@ -304,5 +319,18 @@ describe('parseScutilProxy', () => {
   HTTPSProxy : 10.0.0.1
 }`
     assert.equal(parseScutilProxy(out), 'http://10.0.0.1:8080')
+  })
+})
+
+describe('isLoopbackHost', () => {
+  it('recognises loopback forms', () => {
+    for (const h of ['localhost', 'LOCALHOST', 'localhost.', 'app.localhost', '127.0.0.1', '127.255.0.9', '::1', '[::1]', '0:0:0:0:0:0:0:1', '::ffff:127.0.0.1', '[::ffff:7f00:1]']) {
+      assert.equal(isLoopbackHost(h), true, h)
+    }
+  })
+  it('rejects non-loopback hosts', () => {
+    for (const h of ['example.com', 'localhost.example.com', '128.0.0.1', '10.0.0.1', '0.0.0.0', '::', '::ffff:10.0.0.1', '127.example.com']) {
+      assert.equal(isLoopbackHost(h), false, h)
+    }
   })
 })
